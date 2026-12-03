@@ -1,0 +1,347 @@
+files:
+  - path: "gradle.properties"
+    content: |
+      org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+      android.useAndroidX=true
+      kotlin.code.style=official
+
+  - path: "settings.gradle.kts"
+    content: |
+      pluginManagement {
+          repositories {
+              google()
+              mavenCentral()
+              gradlePluginPortal()
+          }
+      }
+      dependencyResolutionManagement {
+          repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+          repositories {
+              google()
+              mavenCentral()
+          }
+      }
+      rootProject.name = "MobileDataControl"
+      include(":app")
+
+  - path: "build.gradle.kts"
+    content: |
+      plugins {
+          id("com.android.application") version "8.7.3" apply false
+          id("org.jetbrains.kotlin.android") version "2.1.0" apply false
+          id("org.jetbrains.kotlin.plugin.compose") version "2.1.0" apply false
+      }
+
+  - path: "app/build.gradle.kts"
+    content: |
+      plugins {
+          id("com.android.application")
+          id("org.jetbrains.kotlin.android")
+          id("org.jetbrains.kotlin.plugin.compose")
+      }
+      android {
+          namespace = "com.example.mobiledata"
+          compileSdk = 35
+          defaultConfig {
+              applicationId = "com.example.mobiledata"
+              minSdk = 26
+              targetSdk = 35
+              versionCode = 1
+              versionName = "1.0"
+          }
+          buildFeatures { compose = true }
+          compileOptions {
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          kotlinOptions { jvmTarget = "17" }
+      }
+      dependencies {
+          implementation(platform("androidx.compose:compose-bom:2025.02.00"))
+          implementation("androidx.compose.ui:ui")
+          implementation("androidx.compose.material3:material3")
+          implementation("androidx.compose.material:material-icons-extended")
+          implementation("androidx.compose.foundation:foundation")
+          implementation("androidx.activity:activity-compose:1.10.0")
+          implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+          implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+          implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+      }
+
+  - path: "app/src/main/AndroidManifest.xml"
+    content: |
+      <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          xmlns:tools="http://schemas.android.com/tools">
+          <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
+          <uses-permission android:name="android.permission.READ_PHONE_STATE" android:maxSdkVersion="28" />
+          <application
+              android:allowBackup="true"
+              android:label="Контрол на мобилни данни"
+              android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                  <intent-filter>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent-filter>
+              </activity>
+          </application>
+      </manifest>
+
+  - path: "app/src/main/java/com/example/mobiledata/model/DataModels.kt"
+    content: |
+      package com.example.mobiledata.model
+      import java.time.LocalDate
+      data class DayMetrics(
+          val date: LocalDate, val dayIndex: Int, val isFuture: Boolean, val isLastDay: Boolean,
+          val adpMb: Int, val adrMb: Int?, val drMb: Int?, val aiMb: Int?, val pdrMb: Int?
+      )
+      data class MonthlyPeriod(
+          val id: String, val startDate: LocalDate, val endDate: LocalDate,
+          val monthlyPlanMb: Int, val dailyPlanMb: Int, val daysCount: Int, val days: List<DayMetrics>
+      )
+
+  - path: "app/src/main/java/com/example/mobiledata/model/PeriodCalculator.kt"
+    content: |
+      package com.example.mobiledata.model
+      import java.time.LocalDate
+      import java.time.YearMonth
+      import java.time.temporal.ChronoUnit
+      import kotlin.math.min
+      import kotlin.math.roundToInt
+
+      object PeriodCalculator {
+          const val BYTES_PER_MB = 1_048_576.0
+          fun bytesToMb(bytes: Long): Int = if (bytes <= 0L) 0 else (bytes.toDouble() / BYTES_PER_MB).roundToInt()
+          fun calculateEndDate(startDate: LocalDate): LocalDate {
+              val d = startDate.dayOfMonth
+              if (d == 1) return startDate.withDayOfMonth(startDate.lengthOfMonth())
+              val next = YearMonth.from(startDate).plusMonths(1)
+              return next.atDay(min(d - 1, next.lengthOfMonth()))
+          }
+          fun nextPeriodStartDate(prev: MonthlyPeriod): LocalDate = prev.endDate.plusDays(1)
+          fun initialStartDateForToday(today: LocalDate, anchorDay: Int): LocalDate {
+              val cur = YearMonth.from(today)
+              val clamped = cur.atDay(min(anchorDay, cur.lengthOfMonth()))
+              return if (!today.isBefore(clamped)) {
+                  val end = calculateEndDate(clamped)
+                  if (!today.isAfter(end)) clamped else end.plusDays(1)
+              } else {
+                  val prev = cur.minusMonths(1)
+                  prev.atDay(min(anchorDay, prev.lengthOfMonth()))
+              }
+          }
+          fun calculateDailyPlan(mp: Int, days: Int): Int = if (days <= 0) 0 else (mp.toDouble() / days).roundToInt()
+          fun buildPeriod(
+              id: String, startDate: LocalDate, monthlyPlanMb: Int, today: LocalDate,
+              dailyUsage: Map<LocalDate, Int>, accUsage: Map<LocalDate, Int>
+          ): MonthlyPeriod {
+              val endDate = calculateEndDate(startDate)
+              val daysCount = (ChronoUnit.DAYS.between(startDate, endDate) + 1).toInt()
+              val dp = calculateDailyPlan(monthlyPlanMb, daysCount)
+              val days = (0 until daysCount).map { off ->
+                  val date = startDate.plusDays(off.toLong())
+                  val idx = off + 1
+                  val future = date.isAfter(today)
+                  val last = date == endDate
+                  val adp = dp * idx
+                  val dr = if (future) null else (dailyUsage[date] ?: 0)
+                  val adr = if (future) null else (accUsage[date] ?: 0)
+                  val ai = if (adr != null) adp - adr else null
+                  val rem = daysCount - idx
+                  val pdr = if (!future && !last && adr != null && rem > 0) ((monthlyPlanMb - adr).toDouble() / rem).roundToInt() else null
+                  DayMetrics(date, idx, future, last, adp, adr, dr, ai, pdr)
+              }
+              return MonthlyPeriod(id, startDate, endDate, monthlyPlanMb, dp, daysCount, days)
+          }
+      }
+
+  - path: "app/src/main/java/com/example/mobiledata/data/MobileDataUsageSource.kt"
+    content: |
+      package com.example.mobiledata.data
+      import android.Manifest
+      import android.annotation.SuppressLint
+      import android.app.AppOpsManager
+      import android.app.usage.NetworkStatsManager
+      import android.content.Context
+      import android.content.pm.PackageManager
+      import android.net.ConnectivityManager
+      import android.os.Build
+      import android.os.Process
+      import android.telephony.TelephonyManager
+      import androidx.core.content.ContextCompat
+      import com.example.mobiledata.model.PeriodCalculator
+      import java.time.LocalDate
+      import java.time.ZoneId
+
+      class MobileDataUsageSource(private val context: Context) {
+          private val nsm = context.getSystemService(Context.NETWORK_STATS_SERVICE) as NetworkStatsManager
+          fun hasUsageStatsPermission(): Boolean {
+              val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+              val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                  appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+              } else {
+                  @Suppress("DEPRECATION")
+                  appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+              }
+              return mode == AppOpsManager.MODE_ALLOWED
+          }
+          @SuppressLint("HardwareIds", "MissingPermission")
+          private fun subId(): String? {
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return null
+              if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) return null
+              return try {
+                  @Suppress("DEPRECATION")
+                  (context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager).subscriberId
+              } catch (_: SecurityException) { null }
+          }
+          @Suppress("DEPRECATION")
+          fun queryBytes(start: Long, end: Long): Long {
+              if (!hasUsageStatsPermission() || end <= start) return 0L
+              return try {
+                  val b = nsm.querySummaryForDevice(ConnectivityManager.TYPE_MOBILE, subId(), start, end)
+                  if (b != null) b.rxBytes + b.txBytes else 0L
+              } catch (_: Exception) { 0L }
+          }
+          fun getDailyUsageMb(date: LocalDate, today: LocalDate, now: Long): Int {
+              val z = ZoneId.systemDefault()
+              val s = date.atStartOfDay(z).toInstant().toEpochMilli()
+              val e = if (date == today) now else date.plusDays(1).atStartOfDay(z).toInstant().toEpochMilli()
+              return PeriodCalculator.bytesToMb(queryBytes(s, e))
+          }
+          fun getAccumulatedUsageMb(pStart: LocalDate, date: LocalDate, today: LocalDate, now: Long): Int {
+              val z = ZoneId.systemDefault()
+              val s = pStart.atStartOfDay(z).toInstant().toEpochMilli()
+              val e = if (date == today) now else date.plusDays(1).atStartOfDay(z).toInstant().toEpochMilli()
+              return PeriodCalculator.bytesToMb(queryBytes(s, e))
+          }
+      }
+
+  - path: "app/src/main/java/com/example/mobiledata/data/PeriodCsvRepository.kt"
+    content: |
+      package com.example.mobiledata.data
+      import android.content.Context
+      import com.example.mobiledata.model.*
+      import java.io.File
+      import java.time.LocalDate
+
+      class PeriodCsvRepository(context: Context) {
+          private val dir = File(context.filesDir, "periods").apply { mkdirs() }
+          private fun fileOf(id: String) = File(dir, "period_$id.csv")
+          fun loadAllPeriods(today: LocalDate): List<MonthlyPeriod> {
+              val files = dir.listFiles { f -> f.isFile && f.name.startsWith("period_") && f.name.endsWith(".csv") } ?: return emptyList()
+              return files.mapNotNull { parse(it, today) }.sortedBy { it.startDate }
+          }
+          fun savePeriod(p: MonthlyPeriod) {
+              val sb = StringBuilder()
+              sb.appendLine("#ID,${p.id}").appendLine("#START_DATE,${p.startDate}").appendLine("#END_DATE,${p.endDate}")
+                  .appendLine("#MONTHLY_PLAN_MB,${p.monthlyPlanMb}").appendLine("#DAILY_PLAN_MB,${p.dailyPlanMb}")
+                  .appendLine("#DAYS_COUNT,${p.daysCount}").appendLine("date,dayIndex,adpMb,adrMb,drMb,aiMb,pdrMb")
+              p.days.forEach { d ->
+                  sb.appendLine("${d.date},${d.dayIndex},${d.adpMb},${d.adrMb ?: ""},${d.drMb ?: ""},${d.aiMb ?: ""},${d.pdrMb ?: ""}")
+              }
+              fileOf(p.id).writeText(sb.toString(), Charsets.UTF_8)
+          }
+          fun deletePeriod(id: String): Boolean = fileOf(id).let { if (it.exists()) it.delete() else false }
+          private fun parse(file: File, today: LocalDate): MonthlyPeriod? = try {
+              var id = file.nameWithoutExtension.removePrefix("period_")
+              var start: LocalDate? = null; var end: LocalDate? = null
+              var mp = 0; var dp = 0; var cnt = 0
+              val days = mutableListOf<DayMetrics>()
+              for (line in file.readLines(Charsets.UTF_8)) {
+                  if (line.isBlank() || line.startsWith("date,")) continue
+                  if (line.startsWith("#")) {
+                      val p = line.split(",", limit = 2)
+                      if (p.size == 2) when (p[0]) {
+                          "#ID" -> id = p[1].trim()
+                          "#START_DATE" -> start = LocalDate.parse(p[1].trim())
+                          "#END_DATE" -> end = LocalDate.parse(p[1].trim())
+                          "#MONTHLY_PLAN_MB" -> mp = p[1].trim().toInt()
+                          "#DAILY_PLAN_MB" -> dp = p[1].trim().toInt()
+                          "#DAYS_COUNT" -> cnt = p[1].trim().toInt()
+                      }
+                  } else {
+                      val c = line.split(",")
+                      if (c.size >= 7) {
+                          val d = LocalDate.parse(c[0].trim())
+                          val e = end ?: start?.let { PeriodCalculator.calculateEndDate(it) }
+                          days += DayMetrics(d, c[1].trim().toInt(), d.isAfter(today), d == e, c[2].trim().toInt(),
+                              c[3].trim().toIntOrNull(), c[4].trim().toIntOrNull(), c[5].trim().toIntOrNull(), c[6].trim().toIntOrNull())
+                      }
+                  }
+              }
+              val vs = start ?: return null
+              val ve = end ?: PeriodCalculator.calculateEndDate(vs)
+              MonthlyPeriod(id, vs, ve, mp, dp, if (cnt > 0) cnt else days.size, days)
+          } catch (_: Exception) { null }
+      }
+
+  - path: "app/src/main/java/com/example/mobiledata/data/PeriodSyncManager.kt"
+    content: |
+      package com.example.mobiledata.data
+      import com.example.mobiledata.model.*
+      import kotlinx.coroutines.Dispatchers
+      import kotlinx.coroutines.withContext
+      import java.time.LocalDate
+      import java.time.YearMonth
+
+      class PeriodSyncManager(private val repo: PeriodCsvRepository, private val src: MobileDataUsageSource) {
+          suspend fun syncAllPeriods(): List<MonthlyPeriod> = withContext(Dispatchers.IO) {
+              val today = LocalDate.now(); val now = System.currentTimeMillis()
+              val periods = repo.loadAllPeriods(today).toMutableList()
+              if (periods.isEmpty()) {
+                  val s = PeriodCalculator.initialStartDateForToday(today, 1)
+                  buildAndPopulate(s.toString(), s, 10_000, today, now, null).also { repo.savePeriod(it); periods.add(it) }
+              }
+              while (today.isAfter(periods.last().endDate)) {
+                  val prev = periods.last()
+                  val ns = PeriodCalculator.nextPeriodStartDate(prev)
+                  buildAndPopulate(ns.toString(), ns, prev.monthlyPlanMb, today, now, null).also { repo.savePeriod(it); periods.add(it) }
+              }
+              periods.map { p ->
+                  if (p.days.any { !it.date.isAfter(today) && (it.adrMb == null || it.drMb == null || it.date == today) }) {
+                      refreshMissing(p, today, now).also { repo.savePeriod(it) }
+                  } else p
+              }.sortedBy { it.startDate }
+          }
+          suspend fun updatePeriodParameters(p: MonthlyPeriod, newDay: Int, newMp: Int): List<MonthlyPeriod> = withContext(Dispatchers.IO) {
+              val today = LocalDate.now(); val ym = YearMonth.from(p.startDate)
+              val ns = ym.atDay(newDay.coerceIn(1, ym.lengthOfMonth()))
+              repo.savePeriod(buildAndPopulate(p.id, ns, newMp.coerceAtLeast(0), today, System.currentTimeMillis(), p))
+              repo.loadAllPeriods(today)
+          }
+          suspend fun deleteOldestPeriod(): List<MonthlyPeriod> = withContext(Dispatchers.IO) {
+              val today = LocalDate.now(); val list = repo.loadAllPeriods(today)
+              if (list.size > 1) repo.deletePeriod(list.first().id)
+              repo.loadAllPeriods(today)
+          }
+          private fun refreshMissing(p: MonthlyPeriod, today: LocalDate, now: Long): MonthlyPeriod {
+              val exDr = p.days.associate { it.date to it.drMb }; val exAdr = p.days.associate { it.date to it.adrMb }
+              val dr = mutableMapOf<LocalDate, Int>(); val adr = mutableMapOf<LocalDate, Int>()
+              for (d in p.days) {
+                  if (d.date.isAfter(today)) continue
+                  if (d.date == today || exDr[d.date] == null || exAdr[d.date] == null) {
+                      dr[d.date] = src.getDailyUsageMb(d.date, today, now)
+                      adr[d.date] = src.getAccumulatedUsageMb(p.startDate, d.date, today, now)
+                  } else { dr[d.date] = exDr[d.date] ?: 0; adr[d.date] = exAdr[d.date] ?: 0 }
+              }
+              return PeriodCalculator.buildPeriod(p.id, p.startDate, p.monthlyPlanMb, today, dr, adr)
+          }
+          private fun buildAndPopulate(id: String, start: LocalDate, mp: Int, today: LocalDate, now: Long, cached: MonthlyPeriod?): MonthlyPeriod {
+              val end = PeriodCalculator.calculateEndDate(start)
+              val cDr = cached?.days?.mapNotNull { d -> d.drMb?.let { d.date to it } }?.toMap().orEmpty()
+              val dr = mutableMapOf<LocalDate, Int>(); val adr = mutableMapOf<LocalDate, Int>()
+              var sum = 0; var cur = start
+              while (!cur.isAfter(end)) {
+                  if (!cur.isAfter(today)) {
+                      val sDr = src.getDailyUsageMb(cur, today, now)
+                      val sAdr = src.getAccumulatedUsageMb(start, cur, today, now)
+                      val eDr = if (sDr == 0 && cDr[cur] != null && cur.isBefore(today.minusDays(30))) cDr[cur]!! else sDr
+                      sum += eDr
+                      adr[cur] = if (sAdr == 0 && sum > 0 && cur.isBefore(today.minusDays(30))) sum else sAdr
+                      dr[cur] = eDr
+                  }
+                  cur = cur.plusDays(1)
+              }
+              return PeriodCalculator.buildPeriod(id, start, mp, today, dr, adr)
+          }
+      }

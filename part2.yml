@@ -8,6 +8,7 @@ files:
       import androidx.lifecycle.viewModelScope
       import com.example.mobiledata.data.*
       import com.example.mobiledata.model.MonthlyPeriod
+      import com.example.mobiledata.model.PeriodCalculator
       import kotlinx.coroutines.flow.*
       import kotlinx.coroutines.launch
       import java.time.LocalDate
@@ -18,7 +19,8 @@ files:
           val currentPeriodIndex: Int = 0,
           val scrollToTodaySignal: Int = 0,
           val isLoading: Boolean = true,
-          val editingPeriod: MonthlyPeriod? = null
+          val editingPeriod: MonthlyPeriod? = null,
+          val infoMessage: String? = null
       )
 
       class DataControlViewModel(application: Application) : AndroidViewModel(application) {
@@ -53,6 +55,39 @@ files:
               _uiState.update { it.copy(currentPeriodIndex = index.coerceIn(0, (it.periods.size - 1).coerceAtLeast(0))) }
           }
 
+          fun goToPreviousPeriod() {
+              val state = _uiState.value
+              if (state.periods.isEmpty() || state.isLoading) return
+              if (state.currentPeriodIndex > 0) {
+                  selectPeriodIndex(state.currentPeriodIndex - 1)
+                  return
+              }
+              val oldest = state.periods.first()
+              viewModelScope.launch {
+                  _uiState.update { it.copy(isLoading = true) }
+                  when (val res = syncManager.createPreviousPeriod(oldest)) {
+                      is PreviousPeriodResult.Created -> {
+                          val targetId = PeriodCalculator.periodId(PeriodCalculator.previousPeriodStartDate(oldest))
+                          val idx = res.periods.indexOfFirst { it.id == targetId }.coerceAtLeast(0)
+                          _uiState.update { it.copy(periods = res.periods, currentPeriodIndex = idx, isLoading = false) }
+                      }
+                      is PreviousPeriodResult.NoSystemData -> {
+                          _uiState.update {
+                              it.copy(isLoading = false, infoMessage = "Няма системни данни за целия период ${res.periodName}.")
+                          }
+                      }
+                  }
+              }
+          }
+
+          fun goToNextPeriod() {
+              val state = _uiState.value
+              if (state.currentPeriodIndex < state.periods.lastIndex) {
+                  selectPeriodIndex(state.currentPeriodIndex + 1)
+              }
+          }
+
+          fun clearInfoMessage() = _uiState.update { it.copy(infoMessage = null) }
           fun openEditDialog(period: MonthlyPeriod) = _uiState.update { it.copy(editingPeriod = period) }
           fun dismissEditDialog() = _uiState.update { it.copy(editingPeriod = null) }
 
@@ -106,6 +141,7 @@ files:
       import androidx.compose.ui.unit.sp
       import com.example.mobiledata.model.DayMetrics
       import com.example.mobiledata.model.MonthlyPeriod
+      import com.example.mobiledata.model.PeriodCalculator
       import java.time.LocalDate
       import java.time.YearMonth
       import java.time.format.DateTimeFormatter
@@ -122,6 +158,9 @@ files:
           state: MainUiState,
           onRefresh: () -> Unit,
           onSelectPeriod: (Int) -> Unit,
+          onPreviousClick: () -> Unit,
+          onNextClick: () -> Unit,
+          onClearMessage: () -> Unit,
           onOpenEdit: (MonthlyPeriod) -> Unit,
           onDismissEdit: () -> Unit,
           onSaveEdit: (MonthlyPeriod, Int, Int) -> Unit,
@@ -129,8 +168,17 @@ files:
       ) {
           val context = LocalContext.current
           var showDeleteConfirm by remember { mutableStateOf(false) }
+          val snackbarHostState = remember { SnackbarHostState() }
+
+          LaunchedEffect(state.infoMessage) {
+              state.infoMessage?.let { msg ->
+                  snackbarHostState.showSnackbar(msg)
+                  onClearMessage()
+              }
+          }
 
           Scaffold(
+              snackbarHost = { SnackbarHost(snackbarHostState) },
               topBar = {
                   TopAppBar(
                       title = { Text("Контрол мобилни данни", fontSize = 18.sp) },
@@ -170,18 +218,26 @@ files:
                       LaunchedEffect(pagerState.currentPage) {
                           if (pagerState.currentPage != state.currentPeriodIndex) onSelectPeriod(pagerState.currentPage)
                       }
+                      val currentPeriod = state.periods[pagerState.currentPage.coerceIn(0, state.periods.lastIndex)]
                       Row(
                           modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                           horizontalArrangement = Arrangement.SpaceBetween,
                           verticalAlignment = Alignment.CenterVertically
                       ) {
-                          OutlinedButton(onClick = { onSelectPeriod(pagerState.currentPage - 1) }, enabled = pagerState.currentPage > 0) {
+                          OutlinedButton(onClick = onPreviousClick, enabled = !state.isLoading) {
                               Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
                               Spacer(Modifier.width(4.dp))
                               Text("Предишен")
                           }
-                          Text("Период ${pagerState.currentPage + 1} / ${state.periods.size}", fontWeight = FontWeight.Medium)
-                          OutlinedButton(onClick = { onSelectPeriod(pagerState.currentPage + 1) }, enabled = pagerState.currentPage < state.periods.lastIndex) {
+                          Text(
+                              text = PeriodCalculator.periodDisplayName(currentPeriod.startDate),
+                              fontWeight = FontWeight.Bold,
+                              fontSize = 16.sp
+                          )
+                          OutlinedButton(
+                              onClick = onNextClick,
+                              enabled = !state.isLoading && pagerState.currentPage < state.periods.lastIndex
+                          ) {
                               Text("Следващ")
                               Spacer(Modifier.width(4.dp))
                               Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
@@ -202,7 +258,7 @@ files:
               AlertDialog(
                   onDismissRequest = { showDeleteConfirm = false },
                   title = { Text("Изтриване на най-стария период") },
-                  text = { Text("Изтриване на ${old.startDate.format(dateFmt)} – ${old.endDate.format(dateFmt)}?") },
+                  text = { Text("Изтриване на ${PeriodCalculator.periodDisplayName(old.startDate)} (${old.startDate.format(dateFmt)} – ${old.endDate.format(dateFmt)})?") },
                   confirmButton = { Button(onClick = { showDeleteConfirm = false; onDeleteOldest() }) { Text("Изтрий") } },
                   dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("Отказ") } }
               )
@@ -234,6 +290,7 @@ files:
           val colW = 56.dp; val lblW = 76.dp
           val chartH = 140.dp; val monthH = 28.dp; val dateH = 32.dp; val rowH = 34.dp
           val grayBg = Color(0xFFE8E8E8); val todayBg = Color(0xFFFFF8E1); val brd = Color(0xFFBDBDBD)
+          val paleGreenBg = Color(0xFFC8E6C9); val paleRedBg = Color(0xFFFFCDD2)
           val hScroll = rememberScrollState(); val density = LocalDensity.current; val today = LocalDate.now()
 
           LaunchedEffect(period.id, scrollToTodaySignal) {
@@ -276,7 +333,18 @@ files:
                           ValCell(d.aiMb?.toString().orEmpty(), colW, rowH, brd, if (d.date == today) todayBg else Color.White, c)
                       }
                   }
-                  Row { period.days.forEach { d -> ValCell(d.pdrMb?.toString().orEmpty(), colW, rowH, brd, if (d.date == today) todayBg else Color.White) } }
+                  Row {
+                      period.days.forEach { d ->
+                          val pdr = d.pdrMb
+                          val bg = when {
+                              pdr != null && d.date.isBefore(today) ->
+                                  if (pdr >= period.dailyPlanMb) paleGreenBg else paleRedBg
+                              d.date == today -> todayBg
+                              else -> Color.White
+                          }
+                          ValCell(pdr?.toString().orEmpty(), colW, rowH, brd, bg)
+                      }
+                  }
               }
           }
       }
@@ -371,6 +439,9 @@ files:
                           state = state,
                           onRefresh = { vm.refresh() },
                           onSelectPeriod = { vm.selectPeriodIndex(it) },
+                          onPreviousClick = { vm.goToPreviousPeriod() },
+                          onNextClick = { vm.goToNextPeriod() },
+                          onClearMessage = { vm.clearInfoMessage() },
                           onOpenEdit = { vm.openEditDialog(it) },
                           onDismissEdit = { vm.dismissEditDialog() },
                           onSaveEdit = { period, day, plan -> vm.savePeriodEdit(period, day, plan) },

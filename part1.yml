@@ -111,6 +111,12 @@ files:
 
       object PeriodCalculator {
           const val BYTES_PER_MB = 1_048_576.0
+          private val BG_MONTHS_SHORT = arrayOf("Яну", "Фев", "Мар", "Апр", "Май", "Юни", "Юли", "Авг", "Сеп", "Окт", "Ное", "Дек")
+
+          fun periodId(startDate: LocalDate): String = "%04d%02d".format(startDate.year, startDate.monthValue)
+          fun periodDisplayName(startDate: LocalDate): String =
+              "${BG_MONTHS_SHORT[startDate.monthValue - 1]} ${(startDate.year % 100).toString().padStart(2, '0')}"
+
           fun bytesToMb(bytes: Long): Int = if (bytes <= 0L) 0 else (bytes.toDouble() / BYTES_PER_MB).roundToInt()
           fun calculateEndDate(startDate: LocalDate): LocalDate {
               val d = startDate.dayOfMonth
@@ -119,6 +125,10 @@ files:
               return next.atDay(min(d - 1, next.lengthOfMonth()))
           }
           fun nextPeriodStartDate(prev: MonthlyPeriod): LocalDate = prev.endDate.plusDays(1)
+          fun previousPeriodStartDate(source: MonthlyPeriod): LocalDate {
+              val prevYm = YearMonth.from(source.startDate).minusMonths(1)
+              return prevYm.atDay(min(source.startDate.dayOfMonth, prevYm.lengthOfMonth()))
+          }
           fun initialStartDateForToday(today: LocalDate, anchorDay: Int): LocalDate {
               val cur = YearMonth.from(today)
               val clamped = cur.atDay(min(anchorDay, cur.lengthOfMonth()))
@@ -161,6 +171,7 @@ files:
       import android.Manifest
       import android.annotation.SuppressLint
       import android.app.AppOpsManager
+      import android.app.usage.NetworkStats
       import android.app.usage.NetworkStatsManager
       import android.content.Context
       import android.content.pm.PackageManager
@@ -193,6 +204,17 @@ files:
                   @Suppress("DEPRECATION")
                   (context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager).subscriberId
               } catch (_: SecurityException) { null }
+          }
+          @Suppress("DEPRECATION")
+          fun hasSystemDataForFullPeriod(periodStart: LocalDate): Boolean {
+              if (!hasUsageStatsPermission()) return false
+              val z = ZoneId.systemDefault()
+              val endOfDay1 = periodStart.plusDays(1).atStartOfDay(z).toInstant().toEpochMilli()
+              var stats: NetworkStats? = null
+              return try {
+                  stats = nsm.queryDetails(ConnectivityManager.TYPE_MOBILE, subId(), 0L, endOfDay1)
+                  stats?.hasNextBucket() == true
+              } catch (_: Exception) { false } finally { stats?.close() }
           }
           @Suppress("DEPRECATION")
           fun queryBytes(start: Long, end: Long): Long {
@@ -229,7 +251,20 @@ files:
           private fun fileOf(id: String) = File(dir, "period_$id.csv")
           fun loadAllPeriods(today: LocalDate): List<MonthlyPeriod> {
               val files = dir.listFiles { f -> f.isFile && f.name.startsWith("period_") && f.name.endsWith(".csv") } ?: return emptyList()
-              return files.mapNotNull { parse(it, today) }.sortedBy { it.startDate }
+              val loaded = mutableListOf<MonthlyPeriod>()
+              for (f in files) {
+                  val p = parse(f, today) ?: continue
+                  val expectedId = PeriodCalculator.periodId(p.startDate)
+                  if (p.id != expectedId || f.name != "period_$expectedId.csv") {
+                      val migrated = p.copy(id = expectedId)
+                      if (!fileOf(expectedId).exists()) savePeriod(migrated)
+                      f.delete()
+                      loaded += migrated
+                  } else {
+                      loaded += p
+                  }
+              }
+              return loaded.distinctBy { it.id }.sortedBy { it.startDate }
           }
           fun savePeriod(p: MonthlyPeriod) {
               val sb = StringBuilder()
@@ -284,18 +319,23 @@ files:
       import java.time.LocalDate
       import java.time.YearMonth
 
+      sealed class PreviousPeriodResult {
+          data class Created(val periods: List<MonthlyPeriod>) : PreviousPeriodResult()
+          data class NoSystemData(val periodName: String) : PreviousPeriodResult()
+      }
+
       class PeriodSyncManager(private val repo: PeriodCsvRepository, private val src: MobileDataUsageSource) {
           suspend fun syncAllPeriods(): List<MonthlyPeriod> = withContext(Dispatchers.IO) {
               val today = LocalDate.now(); val now = System.currentTimeMillis()
               val periods = repo.loadAllPeriods(today).toMutableList()
               if (periods.isEmpty()) {
                   val s = PeriodCalculator.initialStartDateForToday(today, 1)
-                  buildAndPopulate(s.toString(), s, 10_000, today, now, null).also { repo.savePeriod(it); periods.add(it) }
+                  buildAndPopulate(PeriodCalculator.periodId(s), s, 10_000, today, now, null).also { repo.savePeriod(it); periods.add(it) }
               }
               while (today.isAfter(periods.last().endDate)) {
                   val prev = periods.last()
                   val ns = PeriodCalculator.nextPeriodStartDate(prev)
-                  buildAndPopulate(ns.toString(), ns, prev.monthlyPlanMb, today, now, null).also { repo.savePeriod(it); periods.add(it) }
+                  buildAndPopulate(PeriodCalculator.periodId(ns), ns, prev.monthlyPlanMb, today, now, null).also { repo.savePeriod(it); periods.add(it) }
               }
               periods.map { p ->
                   if (p.days.any { !it.date.isAfter(today) && (it.adrMb == null || it.drMb == null || it.date == today) }) {
@@ -303,10 +343,23 @@ files:
                   } else p
               }.sortedBy { it.startDate }
           }
+          suspend fun createPreviousPeriod(source: MonthlyPeriod): PreviousPeriodResult = withContext(Dispatchers.IO) {
+              val today = LocalDate.now()
+              val prevStart = PeriodCalculator.previousPeriodStartDate(source)
+              val prevId = PeriodCalculator.periodId(prevStart)
+              val existing = repo.loadAllPeriods(today)
+              if (existing.any { it.id == prevId }) return@withContext PreviousPeriodResult.Created(existing)
+              if (!src.hasSystemDataForFullPeriod(prevStart)) {
+                  return@withContext PreviousPeriodResult.NoSystemData(PeriodCalculator.periodDisplayName(prevStart))
+              }
+              val created = buildAndPopulate(prevId, prevStart, source.monthlyPlanMb, today, System.currentTimeMillis(), null)
+              repo.savePeriod(created)
+              PreviousPeriodResult.Created(repo.loadAllPeriods(today))
+          }
           suspend fun updatePeriodParameters(p: MonthlyPeriod, newDay: Int, newMp: Int): List<MonthlyPeriod> = withContext(Dispatchers.IO) {
               val today = LocalDate.now(); val ym = YearMonth.from(p.startDate)
               val ns = ym.atDay(newDay.coerceIn(1, ym.lengthOfMonth()))
-              repo.savePeriod(buildAndPopulate(p.id, ns, newMp.coerceAtLeast(0), today, System.currentTimeMillis(), p))
+              repo.savePeriod(buildAndPopulate(PeriodCalculator.periodId(ns), ns, newMp.coerceAtLeast(0), today, System.currentTimeMillis(), p))
               repo.loadAllPeriods(today)
           }
           suspend fun deleteOldestPeriod(): List<MonthlyPeriod> = withContext(Dispatchers.IO) {
